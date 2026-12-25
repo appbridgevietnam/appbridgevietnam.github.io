@@ -345,7 +345,7 @@ function createCard(app, langData) {
   const playStoreUrl = `https://play.google.com/store/apps/details?id=${app.id}`;
   
   card.innerHTML = `
-    <img src="${app.iconLocal}" alt="${langData.title || ''}">
+    <img src="${app.iconLocal}" alt="${langData.title || ''}" onerror="this.src='${langData.icon || ''}'">
     <div class="app-info">
       <h3>${langData.title || 'App Bridge'}</h3>
       <p>${langData.summary || ''}</p>
@@ -368,7 +368,14 @@ if (typeof FEATURED_APPS_DATA !== 'undefined' && FEATURED_APPS_DATA.length > 0) 
 }
 
 if (typeof APPS_DATA !== 'undefined' && APPS_DATA.length > 0) {
-  APPS_DATA.forEach(app => {
+  const getMaxInstalls = (app) => {
+    const langData = app.locales[uiLang] || app.locales['en'] || app.locales['vi'] || {};
+    return Number(langData.maxInstalls ?? app.locales['en']?.maxInstalls ?? app.locales['vi']?.maxInstalls ?? 0);
+  };
+
+  const sortedApps = [...APPS_DATA].sort((a, b) => getMaxInstalls(b) - getMaxInstalls(a));
+
+  sortedApps.forEach(app => {
     // Select app data language based on browser language
     const langData = app.locales[uiLang] || app.locales['en'] || app.locales['vi'] || {};
     appList.appendChild(createCard(app, langData));

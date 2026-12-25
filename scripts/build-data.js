@@ -4,19 +4,21 @@ const fs = require('fs-extra');
 const path = require('path');
 const axios = require('axios');
 
-// Danh sách các App ID (Bao gồm các app bạn mới đưa và các app cũ trên web)
-const MY_APP_IDS = [
-  'com.appbridge.simplestreak',
-  'vn.lecon.smart_todo_list',
-  'app.bridge.shoppinglist',
-  'com.appbridgevietnam.expiryreminder',
-  'vn.lecon.system.fastchargechecker',
-  'com.appbridge.appusagestatistics',
-  'app.bridge.breakbadgabits',
-  'vn.lecon.device.info',
+// ID nhà phát triển trên Google Play (tự động đồng bộ toàn bộ app đang có trên store)
+const DEVELOPER_ID = '6205244028782286901';
+
+// Các quốc gia kiểm tra khi quét danh sách app từ trang Developer
+// (quét cả 'us' và 'vn' để không bỏ sót app chỉ phát hành tại VN hoặc toàn cầu)
+const SYNC_COUNTRIES = [
+  { lang: 'en', country: 'us' },
+  { lang: 'vi', country: 'vn' },
 ];
 
+// Danh sách các App ID muốn ẩn khỏi website (nếu có)
+const EXCLUDED_APP_IDS = [];
+
 // Danh sách các Ứng dụng nổi bật (Featured Apps)
+// Nếu app trong danh sách này bị xóa khỏi Play Store, script sẽ tự động bỏ qua
 const FEATURED_APP_IDS = [
   'vn.lecon.system.fastchargechecker',
   'com.appbridgevietnam.expiryreminder',
@@ -73,37 +75,104 @@ async function downloadIcon(imageUrl, filename) {
 // Hàm tạm dừng (tránh bị Google chặn IP)
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+// Đọc danh sách App ID hiện có trong js/apps-data.js (để so sánh thêm/xóa)
+async function getPreviousAppIds() {
+  try {
+    if (!(await fs.pathExists(JS_OUTPUT))) return [];
+    const content = await fs.readFile(JS_OUTPUT, 'utf-8');
+    const match = content.match(/const\s+APPS_DATA\s*=\s*(\[[\s\S]*?\]);\s*\n\s*const\s+FEATURED_APPS_DATA/);
+    if (!match) return [];
+    const parsed = JSON.parse(match[1]);
+    return Array.isArray(parsed) ? parsed.map(a => a.id).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Tự động quét toàn bộ danh sách App ID từ trang Developer trên Google Play
+async function fetchDeveloperAppIds() {
+  const appIdSet = new Set();
+  let anySuccess = false;
+
+  for (const { lang, country } of SYNC_COUNTRIES) {
+    let attempt = 0;
+    const maxRetries = 3;
+    while (attempt < maxRetries) {
+      try {
+        const apps = await gplay.developer({
+          devId: DEVELOPER_ID,
+          num: 100,
+          lang,
+          country,
+        });
+        anySuccess = true;
+        for (const app of apps) {
+          if (app.appId && !EXCLUDED_APP_IDS.includes(app.appId)) {
+            appIdSet.add(app.appId);
+          }
+        }
+        break;
+      } catch (err) {
+        attempt++;
+        if (attempt >= maxRetries) {
+          console.error(`  [X] Không thể lấy danh sách app (${country.toUpperCase()}) sau ${maxRetries} lần thử: ${err.message}`);
+        } else {
+          console.log(`  [!] Lỗi lấy danh sách app (${country.toUpperCase()}) (Lần ${attempt}/${maxRetries}). Tự động thử lại sau 2s...`);
+          await delay(2000);
+        }
+      }
+    }
+  }
+
+  if (!anySuccess) {
+    throw new Error('Không thể kết nối tới Google Play để đồng bộ danh sách ứng dụng.');
+  }
+
+  return Array.from(appIdSet);
+}
+
 async function buildAppsData() {
   const skipImages = process.argv.includes('--no-images');
-  
+
   try {
-    if (skipImages) {
-      console.log('🧹 Chế độ --no-images: Bỏ qua việc xóa và tải lại icon mới...');
-      await fs.ensureDir(ICONS_DIR);
-    } else {
-      console.log('🧹 Đang dọn dẹp dữ liệu cũ (Xóa icon cũ, cache cũ)...');
-      // Xóa sạch thư mục icon và tạo lại trống
-      await fs.emptyDir(ICONS_DIR);
+    console.log(`🔍 Đang đồng bộ danh sách ứng dụng từ Google Play (Developer ID: ${DEVELOPER_ID})...`);
+    const previousAppIds = await getPreviousAppIds();
+    const syncedAppIds = await fetchDeveloperAppIds();
+
+    if (syncedAppIds.length === 0) {
+      throw new Error('Google Play trả về 0 ứng dụng. Đã dừng để tránh xóa nhầm dữ liệu cũ.');
     }
 
-    
-    // Đảm bảo thư mục js tồn tại
+    const addedIds = syncedAppIds.filter(id => !previousAppIds.includes(id));
+    const removedIds = previousAppIds.filter(id => !syncedAppIds.includes(id));
+
+    console.log(`✓ Tìm thấy ${syncedAppIds.length} ứng dụng trên Google Play.`);
+    if (addedIds.length > 0) {
+      console.log(`  ➕ Ứng dụng mới thêm (${addedIds.length}): ${addedIds.join(', ')}`);
+    }
+    if (removedIds.length > 0) {
+      console.log(`  ➖ Ứng dụng đã xóa/ẩn (${removedIds.length}): ${removedIds.join(', ')}`);
+    }
+    if (previousAppIds.length > 0 && addedIds.length === 0 && removedIds.length === 0) {
+      console.log('  = Danh sách ứng dụng không thay đổi.');
+    }
+
+    // Đảm bảo thư mục icon và js tồn tại (chỉ xóa icon cũ sau khi đã đồng bộ thành công)
+    await fs.ensureDir(ICONS_DIR);
     await fs.ensureDir(path.dirname(JS_OUTPUT));
-    
-    // Xóa file js cũ nếu có
-    if (await fs.pathExists(JS_OUTPUT)) {
-      await fs.remove(JS_OUTPUT);
+
+    if (skipImages) {
+      console.log('🧹 Chế độ --no-images: Giữ lại icon cũ, chỉ tải icon cho app mới (nếu chưa có) và xóa icon của app đã gỡ...');
     }
 
     console.log('⏳ Bắt đầu lấy dữ liệu đa ngôn ngữ và tải icon từ Google Play...');
 
     const allAppsData = {};
-    const allAppIds = Array.from(new Set([...MY_APP_IDS, ...FEATURED_APP_IDS]));
 
-    for (const appId of allAppIds) {
+    for (const appId of syncedAppIds) {
       console.log(`\n▶ Đang xử lý: ${appId}`);
       console.log(`  - Đang tải đồng thời ${LANGUAGES.length} ngôn ngữ...`);
-      
+
       const appDataItem = {
         id: appId,
         iconLocal: `images/icons/${appId}.png`,
@@ -118,10 +187,10 @@ async function buildAppsData() {
         const maxRetries = 3; // Thử tối đa 3 lần
         while (attempt < maxRetries) {
           try {
-            const appInfo = await gplay.app({ 
-              appId, 
-              lang: lang, 
-              country: LANG_TO_COUNTRY[lang] || 'us' 
+            const appInfo = await gplay.app({
+              appId,
+              lang: lang,
+              country: LANG_TO_COUNTRY[lang] || 'us'
             });
             return { lang, success: true, data: appInfo };
           } catch (err) {
@@ -150,17 +219,18 @@ async function buildAppsData() {
         }
       }
 
-      // Tải icon nếu có URL và không ở chế độ skipImages
-      if (iconUrl && !skipImages) {
-        const iconFileName = `${appId}.png`;
-        await downloadIcon(iconUrl, iconFileName);
-        console.log(`  ✓ Đã tải icon mới: ${iconFileName}`);
-      } else if (iconUrl && skipImages) {
-        console.log(`  ✓ Bỏ qua tải icon: ${appId}.png`);
-      }
-
-      // Chỉ thêm vào danh sách nếu lấy thành công ít nhất 1 ngôn ngữ (Tránh lỗi khi app bị xóa khỏi store hoặc gõ sai ID)
+      // Chỉ thêm vào danh sách nếu lấy thành công ít nhất 1 ngôn ngữ (Tránh lỗi khi app bị xóa khỏi store)
       if (Object.keys(appDataItem.locales).length > 0) {
+        const iconFileName = `${appId}.png`;
+        const iconFilePath = path.join(ICONS_DIR, iconFileName);
+
+        if (iconUrl && (!skipImages || !(await fs.pathExists(iconFilePath)))) {
+          await downloadIcon(iconUrl, iconFileName);
+          console.log(`  ✓ Đã tải icon mới: ${iconFileName}`);
+        } else if (iconUrl && skipImages) {
+          console.log(`  ✓ Giữ nguyên icon hiện có: ${iconFileName}`);
+        }
+
         allAppsData[appId] = appDataItem;
         console.log(`  ✓ Đã tải xong ${Object.keys(appDataItem.locales).length}/${LANGUAGES.length} ngôn ngữ cho ${appId}`);
       } else {
@@ -168,19 +238,34 @@ async function buildAppsData() {
       }
     }
 
-    // Lọc lại dữ liệu theo đúng danh sách ban đầu
-    const appsData = MY_APP_IDS.map(id => allAppsData[id]).filter(Boolean);
+    // Lọc lại dữ liệu theo đúng danh sách đồng bộ từ Play Store
+    const appsData = syncedAppIds.map(id => allAppsData[id]).filter(Boolean);
     const featuredAppsData = FEATURED_APP_IDS.map(id => allAppsData[id]).filter(Boolean);
+
+    if (appsData.length === 0) {
+      throw new Error('Không lấy được dữ liệu chi tiết cho ứng dụng nào. Giữ nguyên dữ liệu cũ.');
+    }
+
+    // Dọn dẹp icon thừa của các app đã bị xóa khỏi Play Store
+    const activeIconFiles = new Set(appsData.map(app => `${app.id}.png`));
+    const existingIconFiles = await fs.readdir(ICONS_DIR);
+    for (const file of existingIconFiles) {
+      if (!activeIconFiles.has(file)) {
+        await fs.remove(path.join(ICONS_DIR, file));
+        console.log(`  🗑 Đã xóa icon thừa: ${file}`);
+      }
+    }
 
     // Xuất ra file JavaScript (.js)
     const fileContent = `// File này được sinh tự động bởi lệnh: npm run update-apps\n\nconst APPS_DATA = ${JSON.stringify(appsData, null, 2)};\n\nconst FEATURED_APPS_DATA = ${JSON.stringify(featuredAppsData, null, 2)};\n`;
     await fs.writeFile(JS_OUTPUT, fileContent, 'utf-8');
-    
-    console.log(`\n🎉 Thành công! Đã lưu dữ liệu đa ngôn ngữ tại: ${JS_OUTPUT}`);
-    console.log(`💡 File JS hiện chứa 2 biến: APPS_DATA và FEATURED_APPS_DATA`);
+
+    console.log(`\n🎉 Thành công! Đã đồng bộ ${appsData.length} ứng dụng và lưu dữ liệu tại: ${JS_OUTPUT}`);
+    console.log(`💡 File JS hiện chứa 2 biến: APPS_DATA (${appsData.length} app) và FEATURED_APPS_DATA (${featuredAppsData.length} app)`);
 
   } catch (error) {
     console.error('\n❌ Có lỗi xảy ra trong quá trình build:', error);
+    process.exitCode = 1;
   }
 }
 
