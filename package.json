@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "update-apps": "node scripts/build-data.js",
-    "update-data-only": "node scripts/build-data.js --no-images",
+    "update-data-only": "node scripts/build-data.js --data-only",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {

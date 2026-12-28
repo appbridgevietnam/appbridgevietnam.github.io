@@ -132,44 +132,60 @@ async function fetchDeveloperAppIds() {
 }
 
 async function buildAppsData() {
-  const skipImages = process.argv.includes('--no-images');
+  const dataOnly = process.argv.includes('--data-only');
+  const skipImages = dataOnly || process.argv.includes('--no-images');
 
   try {
-    console.log(`🔍 Đang đồng bộ danh sách ứng dụng từ Google Play (Developer ID: ${DEVELOPER_ID})...`);
     const previousAppIds = await getPreviousAppIds();
-    const syncedAppIds = await fetchDeveloperAppIds();
+    let targetAppIds = [];
 
-    if (syncedAppIds.length === 0) {
-      throw new Error('Google Play trả về 0 ứng dụng. Đã dừng để tránh xóa nhầm dữ liệu cũ.');
+    if (dataOnly) {
+      console.log('📋 Chế độ --data-only: Sử dụng danh sách ứng dụng hiện có trong js/apps-data.js (không quét lại Play Store, không tải lại icon)...');
+      targetAppIds = previousAppIds.filter(id => !EXCLUDED_APP_IDS.includes(id));
+
+      if (targetAppIds.length === 0) {
+        throw new Error('Chưa có danh sách ứng dụng trong js/apps-data.js. Vui lòng chạy "npm run update-apps" trước.');
+      }
+
+      console.log(`✓ Đang giữ nguyên danh sách ${targetAppIds.length} ứng dụng hiện tại.`);
+    } else {
+      console.log(`🔍 Đang đồng bộ danh sách ứng dụng từ Google Play (Developer ID: ${DEVELOPER_ID})...`);
+      targetAppIds = await fetchDeveloperAppIds();
+
+      if (targetAppIds.length === 0) {
+        throw new Error('Google Play trả về 0 ứng dụng. Đã dừng để tránh xóa nhầm dữ liệu cũ.');
+      }
+
+      const addedIds = targetAppIds.filter(id => !previousAppIds.includes(id));
+      const removedIds = previousAppIds.filter(id => !targetAppIds.includes(id));
+
+      console.log(`✓ Tìm thấy ${targetAppIds.length} ứng dụng trên Google Play.`);
+      if (addedIds.length > 0) {
+        console.log(`  ➕ Ứng dụng mới thêm (${addedIds.length}): ${addedIds.join(', ')}`);
+      }
+      if (removedIds.length > 0) {
+        console.log(`  ➖ Ứng dụng đã xóa/ẩn (${removedIds.length}): ${removedIds.join(', ')}`);
+      }
+      if (previousAppIds.length > 0 && addedIds.length === 0 && removedIds.length === 0) {
+        console.log('  = Danh sách ứng dụng không thay đổi.');
+      }
     }
 
-    const addedIds = syncedAppIds.filter(id => !previousAppIds.includes(id));
-    const removedIds = previousAppIds.filter(id => !syncedAppIds.includes(id));
-
-    console.log(`✓ Tìm thấy ${syncedAppIds.length} ứng dụng trên Google Play.`);
-    if (addedIds.length > 0) {
-      console.log(`  ➕ Ứng dụng mới thêm (${addedIds.length}): ${addedIds.join(', ')}`);
-    }
-    if (removedIds.length > 0) {
-      console.log(`  ➖ Ứng dụng đã xóa/ẩn (${removedIds.length}): ${removedIds.join(', ')}`);
-    }
-    if (previousAppIds.length > 0 && addedIds.length === 0 && removedIds.length === 0) {
-      console.log('  = Danh sách ứng dụng không thay đổi.');
-    }
-
-    // Đảm bảo thư mục icon và js tồn tại (chỉ xóa icon cũ sau khi đã đồng bộ thành công)
+    // Đảm bảo thư mục icon và js tồn tại
     await fs.ensureDir(ICONS_DIR);
     await fs.ensureDir(path.dirname(JS_OUTPUT));
 
-    if (skipImages) {
+    if (skipImages && !dataOnly) {
       console.log('🧹 Chế độ --no-images: Giữ lại icon cũ, chỉ tải icon cho app mới (nếu chưa có) và xóa icon của app đã gỡ...');
     }
 
-    console.log('⏳ Bắt đầu lấy dữ liệu đa ngôn ngữ và tải icon từ Google Play...');
+    console.log(skipImages
+      ? '⏳ Bắt đầu cập nhật dữ liệu đa ngôn ngữ từ Google Play (bỏ qua ảnh)...'
+      : '⏳ Bắt đầu lấy dữ liệu đa ngôn ngữ và tải icon từ Google Play...');
 
     const allAppsData = {};
 
-    for (const appId of syncedAppIds) {
+    for (const appId of targetAppIds) {
       console.log(`\n▶ Đang xử lý: ${appId}`);
       console.log(`  - Đang tải đồng thời ${LANGUAGES.length} ngôn ngữ...`);
 
@@ -224,11 +240,11 @@ async function buildAppsData() {
         const iconFileName = `${appId}.png`;
         const iconFilePath = path.join(ICONS_DIR, iconFileName);
 
-        if (iconUrl && (!skipImages || !(await fs.pathExists(iconFilePath)))) {
+        if (!dataOnly && iconUrl && (!skipImages || !(await fs.pathExists(iconFilePath)))) {
           await downloadIcon(iconUrl, iconFileName);
           console.log(`  ✓ Đã tải icon mới: ${iconFileName}`);
-        } else if (iconUrl && skipImages) {
-          console.log(`  ✓ Giữ nguyên icon hiện có: ${iconFileName}`);
+        } else if (skipImages) {
+          console.log(`  ✓ Bỏ qua tải icon: ${iconFileName}`);
         }
 
         allAppsData[appId] = appDataItem;
@@ -238,21 +254,23 @@ async function buildAppsData() {
       }
     }
 
-    // Lọc lại dữ liệu theo đúng danh sách đồng bộ từ Play Store
-    const appsData = syncedAppIds.map(id => allAppsData[id]).filter(Boolean);
+    // Lọc lại dữ liệu theo đúng danh sách mục tiêu
+    const appsData = targetAppIds.map(id => allAppsData[id]).filter(Boolean);
     const featuredAppsData = FEATURED_APP_IDS.map(id => allAppsData[id]).filter(Boolean);
 
     if (appsData.length === 0) {
       throw new Error('Không lấy được dữ liệu chi tiết cho ứng dụng nào. Giữ nguyên dữ liệu cũ.');
     }
 
-    // Dọn dẹp icon thừa của các app đã bị xóa khỏi Play Store
-    const activeIconFiles = new Set(appsData.map(app => `${app.id}.png`));
-    const existingIconFiles = await fs.readdir(ICONS_DIR);
-    for (const file of existingIconFiles) {
-      if (!activeIconFiles.has(file)) {
-        await fs.remove(path.join(ICONS_DIR, file));
-        console.log(`  🗑 Đã xóa icon thừa: ${file}`);
+    // Chỉ dọn dẹp icon thừa khi chạy đồng bộ danh sách app (không đụng thư mục ảnh khi chạy --data-only)
+    if (!dataOnly) {
+      const activeIconFiles = new Set(appsData.map(app => `${app.id}.png`));
+      const existingIconFiles = await fs.readdir(ICONS_DIR);
+      for (const file of existingIconFiles) {
+        if (!activeIconFiles.has(file)) {
+          await fs.remove(path.join(ICONS_DIR, file));
+          console.log(`  🗑 Đã xóa icon thừa: ${file}`);
+        }
       }
     }
 
@@ -260,7 +278,7 @@ async function buildAppsData() {
     const fileContent = `// File này được sinh tự động bởi lệnh: npm run update-apps\n\nconst APPS_DATA = ${JSON.stringify(appsData, null, 2)};\n\nconst FEATURED_APPS_DATA = ${JSON.stringify(featuredAppsData, null, 2)};\n`;
     await fs.writeFile(JS_OUTPUT, fileContent, 'utf-8');
 
-    console.log(`\n🎉 Thành công! Đã đồng bộ ${appsData.length} ứng dụng và lưu dữ liệu tại: ${JS_OUTPUT}`);
+    console.log(`\n🎉 Thành công! Đã ${dataOnly ? 'cập nhật dữ liệu cho' : 'đồng bộ'} ${appsData.length} ứng dụng và lưu tại: ${JS_OUTPUT}`);
     console.log(`💡 File JS hiện chứa 2 biến: APPS_DATA (${appsData.length} app) và FEATURED_APPS_DATA (${featuredAppsData.length} app)`);
 
   } catch (error) {
