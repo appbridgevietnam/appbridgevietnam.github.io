@@ -1,35 +1,35 @@
 {
   "app.bridge.breakbadgabits": {
-    "minVersionCode": 26120601,
-    "minVersionName": "4.0"
+    "minVersionCode": 26123001,
+    "minVersionName": "4.2"
   },
   "app.bridge.shoppinglist": {
-    "minVersionCode": 26092301,
-    "minVersionName": "2.4"
+    "minVersionCode": 26123001,
+    "minVersionName": "2.6"
   },
   "com.appbridge.appusagestatistics": {
-    "minVersionCode": 26092902,
-    "minVersionName": "2.2"
+    "minVersionCode": 26123001,
+    "minVersionName": "2.4"
   },
   "com.appbridge.simplestreak": {
-    "minVersionCode": 26092101,
-    "minVersionName": "2.7"
+    "minVersionCode": 26123001,
+    "minVersionName": "2.9"
   },
   "com.appbridgevietnam.expiryreminder": {
-    "minVersionCode": 26122802,
+    "minVersionCode": 26123002,
     "minVersionName": "3.1"
   },
   "com.appbridgevietnam.simpleattendance": {
-    "minVersionCode": 26122202,
-    "minVersionName": "1.6"
+    "minVersionCode": 26123002,
+    "minVersionName": "1.8"
   },
   "vn.icheck.connect.wifi": {
     "minVersionCode": 25092701,
     "minVersionName": "1.7"
   },
   "vn.lecon.device.info": {
-    "minVersionCode": 26092101,
-    "minVersionName": "7.6"
+    "minVersionCode": 26123001,
+    "minVersionName": "7.8"
   },
   "vn.lecon.smart_todo_list": {
     "minVersionCode": 1,
