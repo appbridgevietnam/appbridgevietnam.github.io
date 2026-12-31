@@ -52,28 +52,70 @@ const PROJECT_ROOT = path.join(__dirname, '..');
 const ICONS_DIR = path.join(PROJECT_ROOT, 'images', 'icons');
 const JS_OUTPUT = path.join(PROJECT_ROOT, 'js', 'apps-data.js');
 
-// Hàm tải icon về thư mục cục bộ
-async function downloadIcon(imageUrl, filename) {
-  const filePath = path.join(ICONS_DIR, filename);
+// Cấu hình tải đồng thời, tự động thử lại và giới hạn thời gian
+const TOTAL_TIMEOUT_MS = 60 * 1000; // Tối đa 1 phút, quá thời gian này sẽ dừng và báo lỗi
+const REQUEST_TIMEOUT_MS = 15 * 1000; // Timeout cho mỗi request đơn lẻ
+const MAX_CONCURRENT_REQUESTS = 80; // Giới hạn số request song song toàn cục để vừa nhanh vừa tránh bị Google chặn 429
+const RETRY_DELAY_MS = 1500; // Thời gian chờ trước khi thử lại
 
-  const writer = fs.createWriteStream(filePath);
+// Hàm tạm dừng (có kiểm tra mốc deadline để không chờ vượt quá timeout tổng)
+const delay = (ms, deadline) => {
+  const remaining = deadline ? Math.max(0, deadline - Date.now()) : ms;
+  const waitMs = Math.min(ms, remaining);
+  if (waitMs <= 0) return Promise.resolve();
+  return new Promise(resolve => setTimeout(resolve, waitMs));
+};
+
+// Bọc 1 promise với timeout riêng (tự clear timer khi xong)
+function withTimeout(promise, ms, errorMessage) {
+  if (ms <= 0) {
+    return Promise.reject(new Error(errorMessage));
+  }
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(errorMessage)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+// Bộ giới hạn số request chạy song song cùng lúc trên toàn bộ các app
+function createLimiter(maxConcurrent) {
+  let activeCount = 0;
+  const queue = [];
+
+  const next = () => {
+    if (activeCount >= maxConcurrent || queue.length === 0) return;
+    activeCount++;
+    const { fn, resolve, reject } = queue.shift();
+    Promise.resolve()
+      .then(fn)
+      .then(resolve, reject)
+      .finally(() => {
+        activeCount--;
+        next();
+      });
+  };
+
+  return (fn) => new Promise((resolve, reject) => {
+    queue.push({ fn, resolve, reject });
+    next();
+  });
+}
+
+// Hàm tải icon về thư mục cục bộ (tải hoàn chỉnh vào RAM rồi mới ghi file để tránh hỏng file cũ)
+async function downloadIcon(imageUrl, filename, deadline) {
+  const filePath = path.join(ICONS_DIR, filename);
+  const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, Math.max(1000, deadline - Date.now()));
 
   const response = await axios({
     url: imageUrl,
     method: 'GET',
-    responseType: 'stream'
+    responseType: 'arraybuffer',
+    timeout: timeoutMs,
   });
 
-  response.data.pipe(writer);
-
-  return new Promise((resolve, reject) => {
-    writer.on('finish', resolve);
-    writer.on('error', reject);
-  });
+  await fs.writeFile(filePath, Buffer.from(response.data));
 }
-
-// Hàm tạm dừng (tránh bị Google chặn IP)
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Đọc danh sách App ID hiện có trong js/apps-data.js (để so sánh thêm/xóa)
 async function getPreviousAppIds() {
@@ -89,53 +131,157 @@ async function getPreviousAppIds() {
   }
 }
 
-// Tự động quét toàn bộ danh sách App ID từ trang Developer trên Google Play
-async function fetchDeveloperAppIds() {
-  const appIdSet = new Set();
-  let anySuccess = false;
-
-  for (const { lang, country } of SYNC_COUNTRIES) {
+// Tự động quét toàn bộ danh sách App ID từ trang Developer trên Google Play (quét đồng thời các quốc gia)
+async function fetchDeveloperAppIds(deadline) {
+  const fetchCountry = async ({ lang, country }) => {
     let attempt = 0;
-    const maxRetries = 3;
-    while (attempt < maxRetries) {
+    while (Date.now() < deadline) {
+      attempt++;
       try {
-        const apps = await gplay.developer({
-          devId: DEVELOPER_ID,
-          num: 100,
-          lang,
-          country,
-        });
-        anySuccess = true;
-        for (const app of apps) {
-          if (app.appId && !EXCLUDED_APP_IDS.includes(app.appId)) {
-            appIdSet.add(app.appId);
-          }
-        }
-        break;
+        const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
+        const apps = await withTimeout(
+          gplay.developer({
+            devId: DEVELOPER_ID,
+            num: 100,
+            lang,
+            country,
+          }),
+          timeoutMs,
+          `Quá thời gian quét danh sách app (${country.toUpperCase()})`
+        );
+        return apps;
       } catch (err) {
-        attempt++;
-        if (attempt >= maxRetries) {
-          console.error(`  [X] Không thể lấy danh sách app (${country.toUpperCase()}) sau ${maxRetries} lần thử: ${err.message}`);
-        } else {
-          console.log(`  [!] Lỗi lấy danh sách app (${country.toUpperCase()}) (Lần ${attempt}/${maxRetries}). Tự động thử lại sau 2s...`);
-          await delay(2000);
+        if (Date.now() >= deadline) {
+          throw new Error(`Hết thời gian khi quét danh sách app (${country.toUpperCase()}): ${err.message}`);
         }
+        console.log(`  [!] Lỗi lấy danh sách app (${country.toUpperCase()}) lần ${attempt}: ${err.message}. Tự động thử lại...`);
+        await delay(RETRY_DELAY_MS, deadline);
       }
     }
-  }
+    throw new Error(`Quá thời gian 1 phút khi quét danh sách app (${country.toUpperCase()}).`);
+  };
 
-  if (!anySuccess) {
-    throw new Error('Không thể kết nối tới Google Play để đồng bộ danh sách ứng dụng.');
+  const results = await Promise.all(SYNC_COUNTRIES.map(fetchCountry));
+  const appIdSet = new Set();
+  for (const apps of results) {
+    for (const app of apps) {
+      if (app.appId && !EXCLUDED_APP_IDS.includes(app.appId)) {
+        appIdSet.add(app.appId);
+      }
+    }
   }
 
   return Array.from(appIdSet);
 }
 
+// Tải toàn bộ dữ liệu đa ngôn ngữ (+ icon nếu cần) cho 1 app, tự động tải lại phần lỗi cho tới khi xong hoặc hết 1 phút
+async function processApp(appId, { dataOnly, skipImages, deadline, limiter, pendingApps }) {
+  const appDataItem = {
+    id: appId,
+    iconLocal: `images/icons/${appId}.png`,
+    locales: {}
+  };
+
+  let iconUrl = null;
+  let remainingLangs = [...LANGUAGES];
+  let round = 0;
+
+  while (remainingLangs.length > 0) {
+    if (Date.now() >= deadline) {
+      throw new Error(`[${appId}] Quá thời gian 1 phút (còn thiếu ${remainingLangs.length}/${LANGUAGES.length} ngôn ngữ).`);
+    }
+
+    round++;
+    const failedLangs = [];
+
+    await Promise.all(
+      remainingLangs.map(lang =>
+        limiter(async () => {
+          if (Date.now() >= deadline) {
+            failedLangs.push(lang);
+            return;
+          }
+          try {
+            const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
+            const appInfo = await withTimeout(
+              gplay.app({
+                appId,
+                lang,
+                country: LANG_TO_COUNTRY[lang] || 'us',
+              }),
+              timeoutMs,
+              `Timeout ${appId} (${lang})`
+            );
+            appDataItem.locales[lang] = appInfo;
+            if (!iconUrl && appInfo.icon) {
+              iconUrl = appInfo.icon;
+            }
+          } catch {
+            failedLangs.push(lang);
+          }
+        })
+      )
+    );
+
+    remainingLangs = failedLangs;
+
+    if (remainingLangs.length > 0) {
+      if (Date.now() >= deadline) {
+        throw new Error(`[${appId}] Quá thời gian 1 phút (còn thiếu ${remainingLangs.length}/${LANGUAGES.length} ngôn ngữ).`);
+      }
+      console.log(`  [!] ${appId}: Lỗi ${remainingLangs.length} ngôn ngữ ở lượt ${round} (${remainingLangs.slice(0, 5).join(', ')}${remainingLangs.length > 5 ? '...' : ''}). Tự động tải lại...`);
+      await delay(RETRY_DELAY_MS, deadline);
+    }
+  }
+
+  // Giữ đúng thứ tự key ngôn ngữ theo LANGUAGES cho file JSON gọn gàng
+  const orderedLocales = {};
+  for (const lang of LANGUAGES) {
+    if (appDataItem.locales[lang]) {
+      orderedLocales[lang] = appDataItem.locales[lang];
+    }
+  }
+  appDataItem.locales = orderedLocales;
+
+  // Tải icon (có tự động thử lại nếu lỗi)
+  const iconFileName = `${appId}.png`;
+  const iconFilePath = path.join(ICONS_DIR, iconFileName);
+  const needDownloadIcon = !dataOnly && iconUrl && (!skipImages || !(await fs.pathExists(iconFilePath)));
+
+  if (needDownloadIcon) {
+    let iconAttempt = 0;
+    let iconDownloaded = false;
+    while (!iconDownloaded) {
+      if (Date.now() >= deadline) {
+        throw new Error(`[${appId}] Quá thời gian 1 phút khi tải icon.`);
+      }
+      iconAttempt++;
+      try {
+        await limiter(() => downloadIcon(iconUrl, iconFileName, deadline));
+        iconDownloaded = true;
+      } catch (err) {
+        if (Date.now() >= deadline) {
+          throw new Error(`[${appId}] Quá thời gian 1 phút khi tải icon: ${err.message}`);
+        }
+        console.log(`  [!] ${appId}: Lỗi tải icon lần ${iconAttempt} (${err.message}). Tự động tải lại...`);
+        await delay(RETRY_DELAY_MS, deadline);
+      }
+    }
+  }
+
+  pendingApps.delete(appId);
+  console.log(`  ✓ Hoàn tất ${appId} (${Object.keys(appDataItem.locales).length}/${LANGUAGES.length} ngôn ngữ${needDownloadIcon ? ' + icon' : ''})`);
+  return appDataItem;
+}
+
 async function buildAppsData() {
   const dataOnly = process.argv.includes('--data-only');
   const skipImages = dataOnly || process.argv.includes('--no-images');
+  const startTime = Date.now();
+  const deadline = startTime + TOTAL_TIMEOUT_MS;
+  const pendingApps = new Set();
 
-  try {
+  const run = async () => {
     const previousAppIds = await getPreviousAppIds();
     let targetAppIds = [];
 
@@ -150,7 +296,7 @@ async function buildAppsData() {
       console.log(`✓ Đang giữ nguyên danh sách ${targetAppIds.length} ứng dụng hiện tại.`);
     } else {
       console.log(`🔍 Đang đồng bộ danh sách ứng dụng từ Google Play (Developer ID: ${DEVELOPER_ID})...`);
-      targetAppIds = await fetchDeveloperAppIds();
+      targetAppIds = await fetchDeveloperAppIds(deadline);
 
       if (targetAppIds.length === 0) {
         throw new Error('Google Play trả về 0 ứng dụng. Đã dừng để tránh xóa nhầm dữ liệu cũ.');
@@ -179,78 +325,23 @@ async function buildAppsData() {
       console.log('🧹 Chế độ --no-images: Giữ lại icon cũ, chỉ tải icon cho app mới (nếu chưa có) và xóa icon của app đã gỡ...');
     }
 
-    console.log(skipImages
-      ? '⏳ Bắt đầu cập nhật dữ liệu đa ngôn ngữ từ Google Play (bỏ qua ảnh)...'
-      : '⏳ Bắt đầu lấy dữ liệu đa ngôn ngữ và tải icon từ Google Play...');
+    console.log(
+      `🚀 Bắt đầu tải ĐỒNG THỜI tất cả ${targetAppIds.length} ứng dụng (${LANGUAGES.length} ngôn ngữ/app${skipImages ? ', bỏ qua ảnh' : ' + icon'}, giới hạn tối đa ${TOTAL_TIMEOUT_MS / 1000}s)...`
+    );
+
+    targetAppIds.forEach(id => pendingApps.add(id));
+    const limiter = createLimiter(MAX_CONCURRENT_REQUESTS);
+
+    const processedItems = await Promise.all(
+      targetAppIds.map(appId =>
+        processApp(appId, { dataOnly, skipImages, deadline, limiter, pendingApps })
+      )
+    );
 
     const allAppsData = {};
-
-    for (const appId of targetAppIds) {
-      console.log(`\n▶ Đang xử lý: ${appId}`);
-      console.log(`  - Đang tải đồng thời ${LANGUAGES.length} ngôn ngữ...`);
-
-      const appDataItem = {
-        id: appId,
-        iconLocal: `images/icons/${appId}.png`,
-        locales: {}
-      };
-
-      let iconUrl = null;
-
-      // Hàm fetch cho 1 ngôn ngữ với cơ chế tự động thử lại
-      const fetchLangWithRetry = async (lang) => {
-        let attempt = 0;
-        const maxRetries = 3; // Thử tối đa 3 lần
-        while (attempt < maxRetries) {
-          try {
-            const appInfo = await gplay.app({
-              appId,
-              lang: lang,
-              country: LANG_TO_COUNTRY[lang] || 'us'
-            });
-            return { lang, success: true, data: appInfo };
-          } catch (err) {
-            attempt++;
-            if (attempt >= maxRetries) {
-              console.error(`  [X] Thất bại hoàn toàn cho ${lang.toUpperCase()} sau ${maxRetries} lần thử.`);
-              return { lang, success: false, error: err };
-            }
-            console.log(`  [!] Lỗi lấy ${lang.toUpperCase()} (Lần ${attempt}/${maxRetries}). Tự động thử lại sau 2s...`);
-            await delay(2000); // Đợi 2s trước khi thử lại
-          }
-        }
-      };
-
-      // Gửi toàn bộ request của 1 app cùng lúc
-      const fetchPromises = LANGUAGES.map(lang => fetchLangWithRetry(lang));
-      const results = await Promise.all(fetchPromises);
-
-      // Xử lý kết quả trả về
-      for (const res of results) {
-        if (res.success && res.data) {
-          appDataItem.locales[res.lang] = res.data;
-          if (!iconUrl && res.data.icon) {
-            iconUrl = res.data.icon;
-          }
-        }
-      }
-
-      // Chỉ thêm vào danh sách nếu lấy thành công ít nhất 1 ngôn ngữ (Tránh lỗi khi app bị xóa khỏi store)
-      if (Object.keys(appDataItem.locales).length > 0) {
-        const iconFileName = `${appId}.png`;
-        const iconFilePath = path.join(ICONS_DIR, iconFileName);
-
-        if (!dataOnly && iconUrl && (!skipImages || !(await fs.pathExists(iconFilePath)))) {
-          await downloadIcon(iconUrl, iconFileName);
-          console.log(`  ✓ Đã tải icon mới: ${iconFileName}`);
-        } else if (skipImages) {
-          console.log(`  ✓ Bỏ qua tải icon: ${iconFileName}`);
-        }
-
-        allAppsData[appId] = appDataItem;
-        console.log(`  ✓ Đã tải xong ${Object.keys(appDataItem.locales).length}/${LANGUAGES.length} ngôn ngữ cho ${appId}`);
-      } else {
-        console.log(`  [!] Bỏ qua ${appId} vì không tồn tại hoặc lỗi mạng tất cả ngôn ngữ.`);
+    for (const item of processedItems) {
+      if (item && Object.keys(item.locales).length > 0) {
+        allAppsData[item.id] = item;
       }
     }
 
@@ -278,12 +369,20 @@ async function buildAppsData() {
     const fileContent = `// File này được sinh tự động bởi lệnh: npm run update-apps\n\nconst APPS_DATA = ${JSON.stringify(appsData, null, 2)};\n\nconst FEATURED_APPS_DATA = ${JSON.stringify(featuredAppsData, null, 2)};\n`;
     await fs.writeFile(JS_OUTPUT, fileContent, 'utf-8');
 
-    console.log(`\n🎉 Thành công! Đã ${dataOnly ? 'cập nhật dữ liệu cho' : 'đồng bộ'} ${appsData.length} ứng dụng và lưu tại: ${JS_OUTPUT}`);
+    const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
+    console.log(`\n🎉 Thành công sau ${elapsedSec}s! Đã ${dataOnly ? 'cập nhật dữ liệu cho' : 'đồng bộ'} ${appsData.length} ứng dụng và lưu tại: ${JS_OUTPUT}`);
     console.log(`💡 File JS hiện chứa 2 biến: APPS_DATA (${appsData.length} app) và FEATURED_APPS_DATA (${featuredAppsData.length} app)`);
+  };
 
+  try {
+    await withTimeout(
+      run(),
+      TOTAL_TIMEOUT_MS,
+      `Quá thời gian tối đa (${TOTAL_TIMEOUT_MS / 1000} giây).${pendingApps.size > 0 ? ` Các app chưa xong: ${Array.from(pendingApps).join(', ')}` : ''} Đã dừng cập nhật và giữ nguyên dữ liệu cũ.`
+    );
   } catch (error) {
-    console.error('\n❌ Có lỗi xảy ra trong quá trình build:', error);
-    process.exitCode = 1;
+    console.error(`\n❌ Có lỗi xảy ra trong quá trình build: ${error.message || error}`);
+    process.exit(1);
   }
 }
 

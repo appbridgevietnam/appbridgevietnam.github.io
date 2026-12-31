@@ -6,6 +6,7 @@
   "scripts": {
     "update-apps": "node scripts/build-data.js",
     "update-data-only": "node scripts/build-data.js --data-only",
+    "push": "git add . && (git diff --cached --quiet && echo \"Không có thay đổi mới để commit.\" || git commit -m \"Update code\") && git push",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {

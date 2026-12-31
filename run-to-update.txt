@@ -4,6 +4,8 @@ npm run update-apps
 
 npm run update-data-only
 
+npm run push
+
 git add .
 
 git commit -m "Update code"
